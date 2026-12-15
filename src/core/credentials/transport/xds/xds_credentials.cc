@@ -22,7 +22,6 @@
 #include <grpc/impl/channel_arg_names.h>
 
 #include <optional>
-#include <vector>
 
 #include "src/core/config/experiment_env_var.h"
 #include "src/core/credentials/transport/tls/grpc_tls_certificate_provider.h"
@@ -33,7 +32,6 @@
 #include "src/core/load_balancing/xds/xds_channel_args.h"
 #include "src/core/util/grpc_check.h"
 #include "src/core/util/host_port.h"
-#include "src/core/util/matchers.h"
 #include "src/core/util/useful.h"
 #include "src/core/xds/grpc/xds_certificate_provider.h"
 
@@ -41,18 +39,20 @@ namespace grpc_core {
 
 namespace {
 
-enum class SanType { kUri, kIp, kDns };
-
 bool XdsVerifySubjectAlternativeNames(
     const char* const* subject_alternative_names,
     size_t subject_alternative_names_size,
-    const std::vector<StringMatcher>& matchers, SanType san_type) {
+    const std::vector<StringMatcher>& matchers) {
   if (matchers.empty()) return true;
   for (size_t i = 0; i < subject_alternative_names_size; ++i) {
     for (const auto& matcher : matchers) {
-      if (san_type == SanType::kDns &&
-          matcher.type() == StringMatcher::Type::kExact) {
-        // For Exact match on DNS SANs, use DNS rules for verifying SANs.
+      if (matcher.type() == StringMatcher::Type::kExact) {
+        // For Exact match, use DNS rules for verifying SANs
+        // TODO(zhenlian): Right now, the SSL layer does not save the type of
+        // the SAN, so we are doing a DNS style verification for all SANs when
+        // the type is EXACT. When we expose the SAN type, change this to only
+        // do this verification when the SAN type is DNS and match type is
+        // kExact. For all other cases, we should use matcher.Match().
         if (VerifySubjectAlternativeName(subject_alternative_names[i],
                                          matcher.string_matcher())) {
           return true;
@@ -88,8 +88,7 @@ bool XdsCertificateVerifier::Verify(
             request->peer_info.san_names.dns_names,
             request->peer_info.san_names.dns_names_size,
             {StringMatcher::Create(StringMatcher::Type::kExact, sni_name_, true)
-                 .value()},
-            SanType::kDns)) {
+                 .value()})) {
       *sync_status = absl::UnauthenticatedError(
           "SANs from certificate did not match SNI from xDS control plane");
     }
@@ -97,15 +96,15 @@ bool XdsCertificateVerifier::Verify(
     if (!XdsVerifySubjectAlternativeNames(
             request->peer_info.san_names.uri_names,
             request->peer_info.san_names.uri_names_size,
-            xds_certificate_provider_->san_matchers(), SanType::kUri) &&
+            xds_certificate_provider_->san_matchers()) &&
         !XdsVerifySubjectAlternativeNames(
             request->peer_info.san_names.ip_names,
             request->peer_info.san_names.ip_names_size,
-            xds_certificate_provider_->san_matchers(), SanType::kIp) &&
+            xds_certificate_provider_->san_matchers()) &&
         !XdsVerifySubjectAlternativeNames(
             request->peer_info.san_names.dns_names,
             request->peer_info.san_names.dns_names_size,
-            xds_certificate_provider_->san_matchers(), SanType::kDns)) {
+            xds_certificate_provider_->san_matchers())) {
       *sync_status = absl::UnauthenticatedError(
           "SANs from certificate did not match SANs from xDS control plane");
     }
@@ -139,15 +138,12 @@ UniqueTypeName XdsCertificateVerifier::type() const {
   return kFactory.Create();
 }
 
-// Exercises DNS SAN verification only; use XdsCertificateVerifier::Verify to
-// test non-DNS SAN types.
 bool TestOnlyXdsVerifySubjectAlternativeNames(
     const char* const* subject_alternative_names,
     size_t subject_alternative_names_size,
     const std::vector<StringMatcher>& matchers) {
-  return XdsVerifySubjectAlternativeNames(subject_alternative_names,
-                                          subject_alternative_names_size,
-                                          matchers, SanType::kDns);
+  return XdsVerifySubjectAlternativeNames(
+      subject_alternative_names, subject_alternative_names_size, matchers);
 }
 
 //
